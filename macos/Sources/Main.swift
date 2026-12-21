@@ -40,18 +40,25 @@ func mergeSnapshot(_ previous: [String: Any], _ response: [String: Any]?) -> [St
         "ac": ["connected": false], "lamp": ["connected": false],
         "error": "Falha na leitura. Tentando reconectar…"]
     for role in ["ac", "lamp"] {
-        if let current = incoming[role] as? [String: Any], current["connected"] as? Bool == false {
-            var retained = previous[role] as? [String: Any] ?? current
+        guard let current = incoming[role] as? [String: Any] else { continue }
+        var retained = previous[role] as? [String: Any] ?? [:]
+        if current["connected"] as? Bool == false {
             retained["connected"] = false
-            incoming[role] = retained
             if role == "ac" { incoming["temperature"] = previous["temperature"] }
+        } else {
+            retained.merge(current) { _, new in new }
         }
+        if let connected = retained["connected"] as? Bool {
+            incoming["\(role)_connected"] = connected
+        }
+        incoming[role] = retained
     }
     merged.merge(incoming) { _, new in new }
     return merged
 }
 
 final class DemoState: ObservableObject {
+    var onQuit: (() -> Void)?
     @Published var live = true
     @Published var acConnected = false
     @Published var lampConnected = false
@@ -281,6 +288,7 @@ final class DemoState: ObservableObject {
 
 struct RoomPanel: View {
     @ObservedObject var state: DemoState
+    @State private var quitHovered = false
     var body: some View {
         VStack(spacing: 16) {
             HStack {
@@ -301,6 +309,9 @@ struct RoomPanel: View {
                 Text(state.live ? (state.commandPending ? state.requestedTemperature.map { L("Aplicando %d °C…", Int($0)) } ?? L("Aplicando alteração…") : L(state.message)) : L("Prévia visual · sem conexão com os aparelhos"))
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
+                if state.live {
+                    quitButton
+                }
                 if state.tab == 0 {
                     Button { state.showInfo.toggle() } label: {
                         Image(systemName: "slider.horizontal.3").font(.system(size: 16))
@@ -317,6 +328,23 @@ struct RoomPanel: View {
         .padding(18)
         .frame(width: 420)
         .foregroundStyle(.primary)
+    }
+
+    private var quitButton: some View {
+        Button { state.onQuit?() } label: {
+            Text("Quit")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(quitHovered ? Color.red : Color.secondary)
+                .padding(.horizontal, 9)
+                .frame(height: 30)
+                .background(quitHovered ? Color.red.opacity(0.12) : Color.clear, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .onHover { quitHovered = $0 }
+        .help(L("Encerrar Elgin Menu Bar"))
+        .accessibilityLabel(L("Encerrar Elgin Menu Bar"))
     }
 
     private func tabButton(_ title: String, icon: String, index: Int) -> some View {
@@ -614,6 +642,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let layout = PanelLayout()
     var hostingView: NSHostingView<GlassPanel>?
     var eventMonitor: Any?
+    private var statusClickMonitor: Any?
     var subscriptions = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -625,12 +654,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.image = StatusArtwork.image(acText: state.acMenuLabel, lampText: state.lampMenuLabel)
             button.target = self
             button.action = #selector(togglePanel)
-            if #available(macOS 27.0, *) {
-                item.expandedInterfaceDelegate = self
-            } else {
-                button.setButtonType(.toggle)
-            }
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.setButtonType(.momentaryChange)
+            button.sendAction(on: [.leftMouseUp])
+        }
+        state.onQuit = { NSApp.terminate(nil) }
+        // NSStatusBarButton does not reliably send rightMouseUp as a control action.
+        statusClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .rightMouseUp]) { [weak self] event in
+            guard let self, let button = self.item.button, let window = button.window else { return event }
+            let iconRect = window.convertToScreen(button.convert(button.bounds, to: nil))
+            guard iconRect.contains(NSEvent.mouseLocation) else { return event }
+            if event.type == .rightMouseUp { self.showQuitMenu() }
+            return nil
         }
         NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)
             .receive(on: RunLoop.main).sink { [weak self] _ in
@@ -675,12 +709,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.lampCapabilities = ["power": [:]]
         state.busy = true // Simulate a background read, without connecting to devices.
         showPanel()
-        let selectionHandlingConfigured: Bool
-        if #available(macOS 27.0, *) {
-            selectionHandlingConfigured = item.expandedInterfaceDelegate === self
-        } else {
-            selectionHandlingConfigured = item.button?.state == .on
-        }
+        let selectionHandlingConfigured = item.button?.target === self && statusClickMonitor != nil
         let cached: [String: Any] = ["lamp_connected": true, "lamp": ["connected": true, "brightness": 63, "color": ["h": 0.4], "capabilities": ["power": [:]]], "ac_connected": true]
         let failed = mergeSnapshot(cached, ["lamp_connected": false, "lamp": ["connected": false, "capabilities": [:]]])
         let retained = failed["lamp"] as? [String: Any]
@@ -738,29 +767,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func togglePanel() {
         guard item.button != nil else { return }
-        if NSApp.currentEvent?.type == .rightMouseUp {
-            showQuitMenu()
-        } else if panel?.isVisible == true {
+        if panel?.isVisible == true {
             closePanel()
         } else { showPanel() }
     }
 
     private func quitMenu() -> NSMenu {
         let menu = NSMenu()
-        menu.addItem(withTitle: L("Encerrar Elgin Menu Bar"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quit = menu.addItem(withTitle: L("Encerrar Elgin Menu Bar"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApp
         return menu
     }
 
     private func showQuitMenu() {
         closePanel()
-        if #available(macOS 27.0, *), let button = item.button, let window = button.window {
-            let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
-            quitMenu().popUp(positioning: nil, at: NSPoint(x: rect.minX, y: rect.minY), in: nil)
-            return
+        guard let button = item.button else { return }
+        DispatchQueue.main.async { [weak self, weak button] in
+            guard let self, let button else { return }
+            let menu = self.quitMenu()
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
         }
-        item.menu = quitMenu()
-        item.button?.performClick(nil)
-        item.menu = nil
     }
 
     private func showPanel() {
@@ -813,9 +839,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let button = self.item.button, let bar = button.window {
                     let iconRect = bar.convertToScreen(button.convert(button.bounds, to: nil))
                     if iconRect.contains(point) {
-                        if #available(macOS 27.0, *), let session = self.item.expandedInterfaceSession {
-                            session.cancel()
-                        }
                         return
                     }
                 }
@@ -840,13 +863,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.button?.image = StatusArtwork.image(acText: state.acMenuLabel, lampText: state.lampMenuLabel)
         }
         let opened = panel?.isVisible == true
-        if #unavailable(macOS 27.0) {
-            let buttonState: NSControl.StateValue = opened ? .on : .off
-            if item.button?.state != buttonState {
-                item.button?.state = buttonState
-                item.button?.highlight(opened)
-            }
-        }
         let powerSummary = "\(L("Ar-condicionado")): \(state.powerLabel("ac")) · \(L("Iluminação")): \(state.powerLabel("lamp"))"
         item.button?.toolTip = powerSummary
         item.button?.setAccessibilityLabel(opened ? L("Recolher controles do quarto") : L("Abrir controles do quarto"))
@@ -867,32 +883,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func closePanel() {
-        if #available(macOS 27.0, *), let session = item.expandedInterfaceSession {
-            session.cancel()
-            return
-        }
         isPanelOpen = false
         panel?.orderOut(nil)
         updateStatusButton()
         if let eventMonitor { NSEvent.removeMonitor(eventMonitor); self.eventMonitor = nil }
-    }
-}
-
-@available(macOS 27.0, *)
-extension AppDelegate: NSStatusItemExpandedInterfaceDelegate {
-    func statusItem(_ statusItem: NSStatusItem, didBegin expandedInterfaceSession: NSStatusItemExpandedInterfaceSession) {
-        if NSApp.currentEvent?.type == .rightMouseUp || NSApp.currentEvent?.type == .rightMouseDown {
-            expandedInterfaceSession.cancel()
-            showQuitMenu()
-        } else if panel?.isVisible == true {
-            expandedInterfaceSession.cancel()
-        } else {
-            showPanel()
-        }
-    }
-
-    func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
-        closePanel()
     }
 }
 
